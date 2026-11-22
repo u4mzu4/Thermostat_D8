@@ -16,6 +16,9 @@
 #define WIFI_DOWN_RESTART 300000    //5 min without WiFi -> restart
 #define DEVICENR 5         //Number of devices (4x MELCloud + 1x ThermoDisplay/BLU H&T)
 #define INVALIDTEMP 99.9f  //Invalid roomtemperature
+// Window exclusion: a room with exclude=1 (window open > 90 s or tilted > 5 min, written by the iHost and the
+// Wall Display into window,location=<room>) is left out of the minimum - unless it has cooled below FROST_TEMP.
+#define FROST_TEMP 12.0f
 // Setpoint validity. The ThermoDisplay app writes X.49/X.99 values (shown 18.0 .. 25.5 -> stored 17.99 .. 25.49);
 // Holiday mode is 17.99, so the lower bound is 17.5 (was 18.0). See ARCHITECTURE.md.
 #define SETVALUE_MIN 17.5f
@@ -57,7 +60,8 @@ unsigned long lastWifiOk;
 bool resetReasonSent = false;
 // Diagnostics for /status
 String lastQueryError;
-int lastRoomRows = -1;
+int lastRoomRows = -1;           // rows counted in the minimum
+String lastExcluded;             // locations left out because of an open window, e.g. "Nappali Shelly"
 unsigned long queryOkCount = 0;
 unsigned long queryFailCount = 0;
 
@@ -72,6 +76,7 @@ const char index_html[] PROGMEM = R"rawliteral(
     <input type="submit" value="Submit">
   </form>
   <p>Room (min of %devices% sensors): %roomTemp% &deg;C &middot; Boiler: %boiler%</p>
+  <p>Excluded (open window): %excluded%</p>
   <p><small>The setpoint is owned by the ThermoDisplay (Influx <code>thermostat,location=Shelly setValue</code>);
   a value submitted here is written to Influx and the display adopts it.</small></p>
 </body></html>)rawliteral";
@@ -149,7 +154,10 @@ String processor(const String &var) {
     return boilerON ? String("ON") : String("off");
   }
   if (var == "devices") {
-    return String(DEVICENR);
+    return (lastRoomRows < 0) ? String(DEVICENR) : String(lastRoomRows);
+  }
+  if (var == "excluded") {
+    return lastExcluded.length() ? lastExcluded : String("none");
   }
   return String();
 }
@@ -178,8 +186,28 @@ bool InfluxBatchReader() {
   int queryIndex = 0;
   bool ok = true;
 
-  // RoomTemperature: one series per room (4x mitsubishi + thermostat,location=Shelly) -> last() per series.
-  String query1 = "from(bucket: \"thermo_data\") |> range(start: -5m, stop:now()) |> filter(fn: (r) => r[\"_field\"] == \"RoomTemperature\") |> last()";
+  String excluded;
+
+  // RoomTemperature: one series per room (4x mitsubishi + thermostat,location=Shelly) -> last() per series,
+  // each row marked 'excluded' if any window row of its room says exclude=1 (several sensors / sources: OR).
+  // The Shelly thermometer is in the living room, so it follows the Nappali exclusion.
+  // No window data (iHost and Wall Display down, or stale sensors) -> empty list -> every room counts.
+  String query1 = R"flux(
+excl = from(bucket: "thermo_data")
+  |> range(start: -5m)
+  |> filter(fn: (r) => r._measurement == "window" and r._field == "exclude")
+  |> last()
+  |> filter(fn: (r) => r._value > 0)
+  |> group()
+  |> findColumn(fn: (key) => true, column: "location")
+
+from(bucket: "thermo_data")
+  |> range(start: -5m)
+  |> filter(fn: (r) => r._field == "RoomTemperature")
+  |> last()
+  |> map(fn: (r) => ({r with excluded: contains(value: if r.location == "Shelly" then "Nappali" else r.location, set: excl)}))
+  |> keep(columns: ["_value", "location", "excluded"])
+)flux";
   // setValue: a single value regardless of how many series carry it -> group() before last().
   String query2 = "from(bucket: \"thermo_data\") |> range(start: -5m, stop:now()) |> filter(fn: (r) => r[\"_measurement\"] == \"thermostat\" and r[\"_field\"] == \"setValue\") |> group() |> last()";
 
@@ -191,19 +219,28 @@ bool InfluxBatchReader() {
 
   FluxQueryResult result = influxclient.query(query1);
   while (result.next()) {
+    float temp = result.getValueByName("_value").getDouble();
+    // Frost protection: an excluded room colder than FROST_TEMP counts again, so it is heated back up to it.
+    if (result.getValueByName("excluded").getBool() && temp >= FROST_TEMP) {
+      if (excluded.length()) excluded += " ";
+      excluded += result.getValueByName("location").getString();
+      continue;
+    }
     if (queryIndex >= DEVICENR) {  // bounds check: more series than expected -> ignore the extras
       D_println("Influx: more RoomTemperature series than DEVICENR, extra ignored");
       break;
     }
-    roomTempArray[queryIndex] = result.getValueByName("_value").getDouble();
+    roomTempArray[queryIndex] = temp;
     D_print("Influx batchpoint read: ");
     D_println(roomTempArray[queryIndex]);
     queryIndex++;
   }
-  lastRoomRows = queryIndex;
   if (result.getError().length()) {
     lastQueryError = "rooms: " + result.getError();
     ok = false;
+  } else {
+    lastRoomRows = queryIndex;
+    lastExcluded = excluded;
   }
   result.close();
 
@@ -250,6 +287,8 @@ void setup() {
     s += "\nresetReason " + String((int)esp_reset_reason());
     s += "\nrssi " + String(WiFi.RSSI());
     s += "\nroomRows " + String(lastRoomRows);
+    s += "\nexcluded " + lastExcluded;
+    s += "\nfrostTemp " + String(FROST_TEMP, 1);
     s += "\nroomTemp " + String(roomTemp, 2);
     s += "\nsetValue " + String(setValue, 2);
     s += "\nboilerON " + String(boilerON);
