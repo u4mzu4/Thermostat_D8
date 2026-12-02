@@ -65,20 +65,18 @@ String lastExcluded;             // locations left out because of an open window
 unsigned long queryOkCount = 0;
 unsigned long queryFailCount = 0;
 
-// HTML web page to handle input field (input)
+// Read-only info page. The setpoint is set on the ThermoDisplay or on the NAS admin page (heating);
+// this controller only reads it from Influx.
 const char index_html[] PROGMEM = R"rawliteral(
 <!DOCTYPE HTML><html><head>
-  <title>Thermostat Settings</title>
+  <title>Thermostat</title>
   <meta name="viewport" content="width=device-width, initial-scale=1">
   </head><body>
-  <form action="/get">
-    SET: (Actual value: %inputString%) <input type="number" name="input" min="18" max="25.5" step="0.5">
-    <input type="submit" value="Submit">
-  </form>
+  <p>Setpoint: %inputString%</p>
   <p>Room (min of %devices% sensors): %roomTemp% &deg;C &middot; Boiler: %boiler%</p>
   <p>Excluded (open window): %excluded%</p>
   <p><small>The setpoint is owned by the ThermoDisplay (Influx <code>thermostat,location=Shelly setValue</code>);
-  a value submitted here is written to Influx and the display adopts it.</small></p>
+  set it on the display or on the NAS admin page. Diagnostics: <a href="/status">/status</a></small></p>
 </body></html>)rawliteral";
 
 void ManageHeating(float actualValue) {
@@ -168,16 +166,6 @@ bool InfluxWriter(String dataType, String dataUnit, String dataString, float dat
   influxPoint.addTag("data_type", dataType);
   influxPoint.addTag("data_unit", dataUnit);
   influxPoint.addField(dataString, dataPoint);
-  return influxclient.writePoint(influxPoint);
-}
-
-// Setpoint written by the web form: the same series the ThermoDisplay app owns
-// (thermostat,location=Shelly setValue). The display polls it and adopts a newer external value.
-bool InfluxWriteSetValue(float value) {
-  Point influxPoint("thermostat");
-
-  influxPoint.addTag("location", "Shelly");
-  influxPoint.addField("setValue", value);
   return influxclient.writePoint(influxPoint);
 }
 
@@ -280,7 +268,6 @@ void setup() {
   D_print("IP Address: ");
   D_println(WiFi.localIP());
   delay(100);
-  // Send web page with input field to client
   server.on("/status", HTTP_GET, [](AsyncWebServerRequest *request) {
     String s = "build " __DATE__ " " __TIME__;
     s += "\nuptime_s " + String(millis() / 1000);
@@ -299,19 +286,6 @@ void setup() {
   });
   server.on("/", HTTP_GET, [](AsyncWebServerRequest *request) {
     request->send_P(200, "text/html", index_html, processor);
-  });
-  // Send a GET request to <ESP_IP>/get?input=<inputValue>
-  server.on("/get", HTTP_GET, [](AsyncWebServerRequest *request) {
-    // GET input value on <ESP_IP>/get?input=<inputValue>  (shown value, 18.0 .. 25.5 step 0.5)
-    if (request->hasParam("input")) {
-      float shown = request->getParam("input")->value().toFloat();
-      float internal = shown - 0.01f;  // X.49 / X.99 convention, same as the display
-      if ((internal >= SETVALUE_MIN) && (internal <= SETVALUE_MAX)) {
-        setValue = internal;
-        InfluxWriteSetValue(setValue);
-      }
-    }
-    request->redirect("/");
   });
   ElegantOTA.begin(&server);  // Start ElegantOTA
   server.begin();
